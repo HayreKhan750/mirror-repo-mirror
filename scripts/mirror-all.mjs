@@ -36,9 +36,8 @@ const SKIP_ARCHIVED = ['1', 'true', 'yes'].includes(String(process.env.SKIP_ARCH
 const GIT_TIMEOUT_MS = Number(process.env.GIT_TIMEOUT_MS || 0);
 // GitHub secondary rate limits warn against rapid bursts of mutating requests
 // (repo creation, visibility updates, disabling Actions). Space them out.
-const MUTATION_MIN_INTERVAL_MS = Number(process.env.MUTATION_MIN_INTERVAL_MS || 1500);
+const MUTATION_MIN_INTERVAL_MS = Number(process.env.MUTATION_MIN_INTERVAL_MS || 3000);
 let lastMutationAt = 0;
-let blockedUntil = 0;
 let fatalRateLimit = null;
 
 async function wait(ms) {
@@ -47,13 +46,6 @@ async function wait(ms) {
 
 async function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function retryAfterMs(response, fallbackMs = 60_000) {
-  const header = response.headers.get('retry-after');
-  const seconds = Number(header);
-  if (Number.isFinite(seconds) && seconds > 0) return Math.max(seconds * 1000, 5000);
-  return fallbackMs;
 }
 
 function isSecondaryRateLimit(status, text) {
@@ -110,9 +102,6 @@ async function api(token, method, apiPath, body = undefined) {
         await wait(waitUntil - Date.now());
       }
     }
-    if (blockedUntil > Date.now()) {
-      await wait(blockedUntil - Date.now() + 250);
-    }
     if (isMutation) lastMutationAt = Date.now();
     const response = await fetch(url, {
       method,
@@ -133,19 +122,17 @@ async function api(token, method, apiPath, body = undefined) {
     }
     const text = await response.text().catch(() => '');
     const secondary = isSecondaryRateLimit(response.status, text);
-    const retryable = secondary || response.status === 429 || response.status >= 500;
+    if (secondary) {
+      // Retrying while blocked only extends GitHub's abuse block. Stop the
+      // run on the first hit and let the next scheduled run resume.
+      fatalRateLimit = new Error(
+        `${method} ${apiPath} hit GitHub secondary rate limit (HTTP ${response.status}); stopping this run so the next scheduled run can resume`,
+      );
+      throw fatalRateLimit;
+    }
+    const retryable = response.status === 429 || response.status >= 500;
     if (retryable && attempt < 6) {
-      if (secondary) {
-        const waitMs = retryAfterMs(response, Math.min(60_000 * attempt, 300_000));
-        blockedUntil = Math.max(blockedUntil, Date.now() + waitMs);
-        if (attempt >= 4) {
-          fatalRateLimit = new Error(
-            `GitHub secondary rate limit persisted for ${waitMs} ms; stopping this run so the next schedule can resume`,
-          );
-        }
-      } else {
-        await wait(attempt * 2500);
-      }
+      await wait(attempt * 3000);
       continue;
     }
     throw new Error(`${method} ${apiPath} -> HTTP ${response.status}: ${text.slice(0, 500)}`);
