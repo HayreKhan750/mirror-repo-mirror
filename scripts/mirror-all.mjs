@@ -34,6 +34,32 @@ const ONLY_REPO = (process.env.ONLY_REPO || '').trim();
 const SKIP_FORKS = ['1', 'true', 'yes'].includes(String(process.env.SKIP_FORKS || '').toLowerCase());
 const SKIP_ARCHIVED = ['1', 'true', 'yes'].includes(String(process.env.SKIP_ARCHIVED || '').toLowerCase());
 const GIT_TIMEOUT_MS = Number(process.env.GIT_TIMEOUT_MS || 0);
+// GitHub secondary rate limits warn against rapid bursts of mutating requests
+// (repo creation, visibility updates, disabling Actions). Space them out.
+const MUTATION_MIN_INTERVAL_MS = Number(process.env.MUTATION_MIN_INTERVAL_MS || 1500);
+let lastMutationAt = 0;
+let blockedUntil = 0;
+let fatalRateLimit = null;
+
+async function wait(ms) {
+  if (ms > 0) await sleep(ms);
+}
+
+async function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function retryAfterMs(response, fallbackMs = 60_000) {
+  const header = response.headers.get('retry-after');
+  const seconds = Number(header);
+  if (Number.isFinite(seconds) && seconds > 0) return Math.max(seconds * 1000, 5000);
+  return fallbackMs;
+}
+
+function isSecondaryRateLimit(status, text) {
+  if (status !== 403 && status !== 429) return false;
+  return /secondary rate limit|abuse detection|rate limit/i.test(text) || status === 429;
+}
 
 function log(message) {
   console.log(`[${new Date().toISOString()}] ${message}`);
@@ -72,13 +98,21 @@ function fail(repo, error) {
   console.error(`[${new Date().toISOString()}] ERROR ${repo ? labelOf(repo) : ''}: ${sanitize(error?.message ?? error, repo)}`);
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 async function api(token, method, apiPath, body = undefined) {
   const url = apiPath.startsWith('http') ? apiPath : `https://api.github.com${apiPath}`;
-  for (let attempt = 1; attempt <= 4; attempt += 1) {
+  const isMutation = method !== 'GET' && method !== 'HEAD';
+  for (let attempt = 1; attempt <= 6; attempt += 1) {
+    if (fatalRateLimit) throw fatalRateLimit;
+    if (isMutation) {
+      if (lastMutationAt) {
+        const waitUntil = lastMutationAt + MUTATION_MIN_INTERVAL_MS;
+        await wait(waitUntil - Date.now());
+      }
+    }
+    if (blockedUntil > Date.now()) {
+      await wait(blockedUntil - Date.now() + 250);
+    }
+    if (isMutation) lastMutationAt = Date.now();
     const response = await fetch(url, {
       method,
       headers: {
@@ -97,9 +131,20 @@ async function api(token, method, apiPath, body = undefined) {
       return text ? JSON.parse(text) : null;
     }
     const text = await response.text().catch(() => '');
-    const retryable = response.status === 429 || response.status >= 500;
-    if (retryable && attempt < 4) {
-      await sleep(attempt * 2500);
+    const secondary = isSecondaryRateLimit(response.status, text);
+    const retryable = secondary || response.status === 429 || response.status >= 500;
+    if (retryable && attempt < 6) {
+      if (secondary) {
+        const waitMs = retryAfterMs(response, Math.min(60_000 * attempt, 300_000));
+        blockedUntil = Math.max(blockedUntil, Date.now() + waitMs);
+        if (attempt >= 4) {
+          fatalRateLimit = new Error(
+            `GitHub secondary rate limit persisted for ${waitMs} ms; stopping this run so the next schedule can resume`,
+          );
+        }
+      } else {
+        await wait(attempt * 2500);
+      }
       continue;
     }
     throw new Error(`${method} ${apiPath} -> HTTP ${response.status}: ${text.slice(0, 500)}`);
@@ -244,9 +289,12 @@ async function ensureBackupRepo(backupOwner, backupToken, existingByName, source
   }
   // Disable Actions before any content is pushed, and keep it disabled on
   // every run so a mirrored workflow can never execute in a backup account.
-  await api(backupToken, 'PUT', `/repos/${encodeURIComponent(backupOwner)}/${encodeURIComponent(destName)}/actions/permissions`, {
-    enabled: false,
-  });
+  // Check first so steady-state runs do not add unnecessary mutating calls.
+  const permsPath = `/repos/${encodeURIComponent(backupOwner)}/${encodeURIComponent(destName)}/actions/permissions`;
+  const perms = await api(backupToken, 'GET', permsPath);
+  if (!perms || perms.enabled !== false) {
+    await api(backupToken, 'PUT', permsPath, { enabled: false });
+  }
   return { repo, created, destName };
 }
 
@@ -341,8 +389,13 @@ async function main() {
   let pushedRepos = 0;
   let createdRepos = 0;
   let failed = 0;
+  let stoppedForRateLimit = 0;
   for (const source of selected) {
     const label = labelOf(source);
+    if (fatalRateLimit) {
+      stoppedForRateLimit += 1;
+      continue;
+    }
     try {
       for (const backup of backupState) {
         const { created } = await ensureBackupRepo(backup.owner, backup.token, backup.repos, source);
@@ -359,9 +412,14 @@ async function main() {
     }
   }
   log(
-    `done: mirrored=${mirrored} pushed=${pushedRepos} createdBackupRepos=${createdRepos} failed=${failed} total=${selected.length}`,
+    `done: mirrored=${mirrored} pushed=${pushedRepos} createdBackupRepos=${createdRepos} failed=${failed} deferred=${stoppedForRateLimit} total=${selected.length}`,
   );
-  if (failed > 0) process.exitCode = 1;
+  if (fatalRateLimit) {
+    fail(null, fatalRateLimit);
+    process.exitCode = 1;
+  } else if (failed > 0) {
+    process.exitCode = 1;
+  }
 }
 
 main()
