@@ -157,7 +157,7 @@ function repoUrl(owner, name) {
   return `https://x-access-token@github.com/${encodeURIComponent(owner)}/${encodeURIComponent(name)}.git`;
 }
 
-function runGit(args, token, { cwd = undefined, timeout = GIT_TIMEOUT_MS } = {}) {
+function runGit(args, token, { cwd = workRoot, timeout = GIT_TIMEOUT_MS } = {}) {
   const result = spawnSync('git', args, {
     cwd,
     env: gitEnv(token),
