@@ -61,6 +61,22 @@ function warn(message) {
   console.warn(`[${new Date().toISOString()}] WARNING: ${message}`);
 }
 
+const BACKOFF_FILE = path.join(process.cwd(), '.mirror-backoff-until');
+
+function readBackoffUntil() {
+  try {
+    const value = fs.readFileSync(BACKOFF_FILE, 'utf8').trim();
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function writeBackoffUntil(untilMs) {
+  fs.writeFileSync(BACKOFF_FILE, `${new Date(untilMs).toISOString()}\n`);
+}
+
 function labelOf(repo) {
   if (!repo.private) return repo.name;
   const digest = crypto.createHash('sha256').update(repo.name).digest('hex').slice(0, 8);
@@ -354,6 +370,14 @@ async function main() {
     if (!backup.token) throw new Error(`Missing token env ${backup.envName} for ${backup.owner}`);
   }
 
+  // After a secondary rate limit, skip scheduled runs until the cooldown
+  // expires instead of retrying and extending GitHub's abuse block.
+  const backoffUntil = readBackoffUntil();
+  if (backoffUntil > Date.now()) {
+    log(`GitHub rate-limit cooldown active until ${new Date(backoffUntil).toISOString()}; skipping this run`);
+    return;
+  }
+
   let sourceRepos = await listSourceRepos();
   log(`source ${SOURCE_OWNER}: ${sourceRepos.length} repositories`);
   let selected = sourceRepos.map((repo) => ({
@@ -414,10 +438,15 @@ async function main() {
     `done: mirrored=${mirrored} pushed=${pushedRepos} createdBackupRepos=${createdRepos} failed=${failed} deferred=${stoppedForRateLimit} total=${selected.length}`,
   );
   if (fatalRateLimit) {
+    const until = Date.now() + 60 * 60 * 1000;
+    writeBackoffUntil(until);
     fail(null, fatalRateLimit);
+    log(`cooldown: skipping runs until ${new Date(until).toISOString()}`);
     process.exitCode = 1;
   } else if (failed > 0) {
     process.exitCode = 1;
+  } else {
+    fs.rmSync(BACKOFF_FILE, { force: true });
   }
 }
 
