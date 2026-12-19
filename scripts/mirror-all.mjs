@@ -90,7 +90,8 @@ function sanitize(text, repo) {
     .replace(/gh[pousr]_[A-Za-z0-9_]+/g, '***')
     .replace(/github_pat_[A-Za-z0-9_]+/g, '***')
     .replace(/napi_[A-Za-z0-9_-]+/g, '***')
-    .replace(/rnd_[A-Za-z0-9_-]+/g, '***');
+    .replace(/rnd_[A-Za-z0-9_-]+/g, '***')
+    .replace(/\s*\r?\n\s*/g, ' | ');
   return output.trim().slice(0, 2000);
 }
 
@@ -333,6 +334,17 @@ async function mirrorRepo(source, backupState) {
     await retryGit(`clone ${label}`, () =>
       runGit(['clone', '--mirror', '--quiet', repoUrl(SOURCE_OWNER, source.name), tempDir], SOURCE_TOKEN),
     );
+    // `git clone --mirror` also fetches GitHub's hidden refs/pull/* refs,
+    // which a backup repository rejects ("deny updating a hidden ref"). Keep
+    // only branches and tags so pushes mirror the actual repository content.
+    const localRefs = runGit(['-C', tempDir, 'for-each-ref', '--format=%(refname)'], SOURCE_TOKEN)
+      .split(/\r?\n/)
+      .filter(Boolean);
+    for (const ref of localRefs) {
+      if (!ref.startsWith('refs/heads/') && !ref.startsWith('refs/tags/')) {
+        runGit(['-C', tempDir, 'update-ref', '-d', ref], SOURCE_TOKEN);
+      }
+    }
     let pushed = 0;
     for (const backup of mismatches) {
       log(`${label}: pushing to ${backup.owner}/${source.private ? destName.replace(source.name, label) : destName}`);
