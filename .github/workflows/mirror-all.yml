@@ -1,0 +1,72 @@
+name: Mirror all Hayredin950 repositories
+
+# This repository contains no source code and no credentials. Tokens live only
+# in GitHub Actions encrypted secrets. Scheduled runs use the public-repo
+# standard runner so mirroring does not consume private-repo Actions minutes.
+#
+# Every Hayredin950 repository (private and public, forks included) is mirrored
+# into HayreBuilds/mirror-<name> and HayreKhan750/mirror-<name>. Mirror
+# visibility matches the source visibility, and Actions is disabled on every
+# backup mirror so copied workflows never execute there.
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+    inputs:
+      only:
+        description: 'Mirror only this source repository name (optional, for testing)'
+        required: false
+        type: string
+      skip_forks:
+        description: 'Skip forked repositories'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mirror-all-hayredin950
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    name: Mirror repositories to backup accounts
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Check out mirror control repository
+        uses: actions/checkout@v4
+
+      - name: Keep mirror schedule active
+        # GitHub disables schedules on public repos after 60 days without
+        # repository activity. Record a small heartbeat about once a month.
+        if: success()
+        run: |
+          set -euo pipefail
+          now="$(date -u +%s)"
+          stored=0
+          if [ -f .mirror-heartbeat ]; then
+            stored="$(cat .mirror-heartbeat 2>/dev/null || echo 0)"
+          fi
+          if [ "$stored" -eq 0 ] 2>/dev/null || [ $((now - stored)) -ge 2592000 ]; then
+            printf '%s\n' "$now" > .mirror-heartbeat
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add .mirror-heartbeat
+            git commit -m 'chore: keep mirror schedule active'
+            git push origin HEAD:main
+          fi
+
+      - name: Mirror all source repositories
+        env:
+          SOURCE_OWNER: Hayredin950
+          SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          MIRROR_BACKUPS: HayreBuilds:HAYREBUILDS_TOKEN,HayreKhan750:HAYREKHAN750_TOKEN
+          HAYREBUILDS_TOKEN: ${{ secrets.HAYREBUILDS_TOKEN }}
+          HAYREKHAN750_TOKEN: ${{ secrets.HAYREKHAN750_TOKEN }}
+          ONLY_REPO: ${{ inputs.only }}
+          SKIP_FORKS: ${{ inputs.skip_forks }}
+        run: node scripts/mirror-all.mjs
