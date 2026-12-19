@@ -336,7 +336,7 @@ async function mirrorRepo(source, backupState) {
     for (const backup of mismatches) {
       log(`${label}: pushing to ${backup.owner}/${source.private ? destName.replace(source.name, label) : destName}`);
       await retryGit(`push ${label} -> ${backup.owner}`, () =>
-        runGit(['-C', tempDir, 'push', '--mirror', '--quiet', repoUrl(backup.owner, destName)], backup.token),
+        runGit(['-C', tempDir, 'push', '--mirror', '--force', '--quiet', repoUrl(backup.owner, destName)], backup.token),
       );
       pushed += 1;
     }
