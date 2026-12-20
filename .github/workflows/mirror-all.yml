@@ -23,6 +23,11 @@ on:
         required: false
         type: boolean
         default: false
+      bypass_push_protection:
+        description: 'One-off exact-mirror bypass for secrets already public in a public source (never private sources)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -71,6 +76,7 @@ jobs:
           HAYREKHAN750_TOKEN: ${{ secrets.HAYREKHAN750_TOKEN }}
           ONLY_REPO: ${{ inputs.only }}
           SKIP_FORKS: ${{ inputs.skip_forks }}
+          ALLOW_PUSH_PROTECTION_BYPASS: ${{ inputs.bypass_push_protection }}
         run: node scripts/mirror-all.mjs
 
       - name: Persist mirror cooldown state

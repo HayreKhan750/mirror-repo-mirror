@@ -37,6 +37,13 @@ const SKIP_ARCHIVED = ['1', 'true', 'yes'].includes(String(process.env.SKIP_ARCH
 // cooldown, and treat a rate-limit stop as an expected hand-off to the next
 // drain job (exit 0 after persisting the new cooldown) instead of a failure.
 const DRAIN_MODE = ['1', 'true', 'yes'].includes(String(process.env.DRAIN_MODE || '').toLowerCase());
+// Explicit one-off escape hatch for exact mirrors of already-public sources
+// whose history contains secrets GitHub refuses to accept on a new mirror.
+// Never applies to private sources; each blocked secret is bypassed via the
+// official push-protection bypass API for that backup repository.
+const ALLOW_PUSH_PROTECTION_BYPASS = ['1', 'true', 'yes'].includes(
+  String(process.env.ALLOW_PUSH_PROTECTION_BYPASS || '').toLowerCase(),
+);
 const GIT_TIMEOUT_MS = Number(process.env.GIT_TIMEOUT_MS || 0);
 // GitHub secondary rate limits warn against rapid bursts of mutating requests
 // (repo creation, visibility updates, disabling Actions). Space them out.
@@ -232,8 +239,13 @@ function runGit(args, token, { cwd = workRoot, timeout = GIT_TIMEOUT_MS } = {}) 
   });
   if (result.error) throw new Error(`git failed to start: ${result.error.message}`);
   if (result.status !== 0) {
-    const detail = `${result.stderr || ''}${result.stdout || ''}`.trim().slice(-2500);
-    throw new Error(`git ${args[0]} exited ${result.status}: ${detail}`);
+    const fullOutput = `${result.stderr || ''}${result.stdout || ''}`;
+    const detail = fullOutput.trim().slice(-2500);
+    const error = new Error(`git ${args[0]} exited ${result.status}: ${detail}`);
+    // Keep full output only for machine parsing (secret-scanning placeholder
+    // IDs); never log it because it may contain repository names or URLs.
+    error.gitOutput = fullOutput;
+    throw error;
   }
   return result.stdout || '';
 }
@@ -365,11 +377,52 @@ async function mirrorRepo(source, backupState) {
       }
     }
     let pushed = 0;
+    const mayBypassPushProtection = ALLOW_PUSH_PROTECTION_BYPASS && !source.private;
     for (const backup of mismatches) {
       log(`${label}: pushing to ${backup.owner}/${source.private ? destName.replace(source.name, label) : destName}`);
-      await retryGit(`push ${label} -> ${backup.owner}`, () =>
-        runGit(['-C', tempDir, 'push', '--mirror', '--force', '--quiet', repoUrl(backup.owner, destName)], backup.token),
-      );
+      if (!mayBypassPushProtection) {
+        await retryGit(`push ${label} -> ${backup.owner}`, () =>
+          runGit(['-C', tempDir, 'push', '--mirror', '--force', '--quiet', repoUrl(backup.owner, destName)], backup.token),
+        );
+      } else {
+        let pushedThis = false;
+        for (let attempt = 1; attempt <= 8 && !pushedThis; attempt += 1) {
+          try {
+            await runGit(
+              ['-C', tempDir, 'push', '--mirror', '--force', '--quiet', repoUrl(backup.owner, destName)],
+              backup.token,
+            );
+            pushedThis = true;
+          } catch (error) {
+            const ids = [
+              ...new Set(
+                [...String(error?.gitOutput || '').matchAll(/unblock-secret\/([A-Za-z0-9]+)/g)].map((match) => match[1]),
+              ),
+            ];
+            if (ids.length === 0) throw error;
+            let created = 0;
+            for (const placeholderId of ids) {
+              try {
+                await api(
+                  backup.token,
+                  'POST',
+                  `/repos/${encodeURIComponent(backup.owner)}/${encodeURIComponent(destName)}/secret-scanning/push-protection-bypasses`,
+                  { reason: 'will_fix_later', placeholder_id: placeholderId },
+                );
+                created += 1;
+              } catch (bypassError) {
+                log(
+                  `${label}: push-protection bypass attempt failed in ${backup.owner} for ${destName}: ${sanitize(bypassError?.message || bypassError)}`,
+                );
+              }
+            }
+            if (created === 0) throw error;
+            log(`${label}: created ${created} push-protection bypass(es) in ${backup.owner}; retrying push`);
+            await sleep(2000);
+          }
+        }
+        if (!pushedThis) throw new Error(`push ${label} -> ${backup.owner} did not succeed after push-protection bypass attempts`);
+      }
       pushed += 1;
     }
     return { synced: true, pushedTo: pushed };
