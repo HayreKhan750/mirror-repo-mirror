@@ -1,0 +1,93 @@
+name: Drain mirror creation queue
+
+# One-shot drain for GitHub's repository-creation secondary rate limit.
+# Each matrix job waits out the persisted cooldown, runs one mirror batch,
+# and stops early once `.mirror-status` says every source is mirrored.
+# max-parallel: 1 makes the batches strictly sequential without relying on
+# GitHub's unreliable `schedule` trigger. Public-repo standard runners do not
+# consume private Actions minutes.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mirror-all-hayredin950
+  cancel-in-progress: false
+
+jobs:
+  drain:
+    name: Mirror drain batch ${{ matrix.batch }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        batch: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - name: Check out mirror control repository
+        uses: actions/checkout@v4
+
+      - name: Check whether mirroring is already complete
+        id: gate
+        run: |
+          set -euo pipefail
+          if [ -f .mirror-status ] && grep -qx 'complete=true' .mirror-status; then
+            echo "Mirror status is complete; skipping this batch."
+            echo "complete=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "complete=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Wait for GitHub rate-limit cooldown
+        if: steps.gate.outputs.complete != 'true'
+        run: |
+          set -euo pipefail
+          if [ -f .mirror-backoff-until ]; then
+            until_iso="$(tr -d '[:space:]' < .mirror-backoff-until)"
+            if [ -n "$until_iso" ]; then
+              until_epoch="$(date -u -d "$until_iso" +%s 2>/dev/null || echo 0)"
+              now_epoch="$(date -u +%s)"
+              wait_s=$((until_epoch - now_epoch))
+              if [ "$wait_s" -gt 0 ]; then
+                echo "Cooldown active until $until_iso; waiting ${wait_s}s"
+                sleep "$wait_s"
+              fi
+            fi
+          fi
+          echo "Cooldown clear at $(date -u)"
+
+      - name: Mirror all source repositories
+        if: steps.gate.outputs.complete != 'true'
+        env:
+          SOURCE_OWNER: Hayredin950
+          SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          MIRROR_BACKUPS: HayreBuilds:HAYREBUILDS_TOKEN,HayreKhan750:HAYREKHAN750_TOKEN
+          HAYREBUILDS_TOKEN: ${{ secrets.HAYREBUILDS_TOKEN }}
+          HAYREKHAN750_TOKEN: ${{ secrets.HAYREKHAN750_TOKEN }}
+          DRAIN_MODE: '1'
+        run: node scripts/mirror-all.mjs
+
+      - name: Persist mirror state
+        if: always() && steps.gate.outputs.complete != 'true'
+        run: |
+          set -euo pipefail
+          for state_file in .mirror-backoff-until .mirror-status; do
+            if [ -e "$state_file" ] || git ls-files --error-unmatch "$state_file" >/dev/null 2>&1; then
+              git add -A -- "$state_file"
+            fi
+          done
+          if ! git diff --cached --quiet; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m 'chore: update mirror state'
+            for attempt in 1 2 3; do
+              if git push origin HEAD:main; then
+                break
+              fi
+              sleep $((attempt * 5))
+            done
+          fi

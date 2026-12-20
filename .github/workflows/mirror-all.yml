@@ -75,12 +75,14 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
-          if [ -e .mirror-backoff-until ] || git ls-files --error-unmatch .mirror-backoff-until >/dev/null 2>&1; then
-            git add -A -- .mirror-backoff-until
-            if ! git diff --cached --quiet; then
-              git config user.name 'github-actions[bot]'
-              git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-              git commit -m 'chore: update mirror cooldown state'
-              git push origin HEAD:main
+          for state_file in .mirror-backoff-until .mirror-status; do
+            if [ -e "$state_file" ] || git ls-files --error-unmatch "$state_file" >/dev/null 2>&1; then
+              git add -A -- "$state_file"
             fi
+          done
+          if ! git diff --cached --quiet; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m 'chore: update mirror cooldown state'
+            git push origin HEAD:main
           fi

@@ -33,6 +33,10 @@ const PREFIX = process.env.MIRROR_PREFIX || 'mirror-';
 const ONLY_REPO = (process.env.ONLY_REPO || '').trim();
 const SKIP_FORKS = ['1', 'true', 'yes'].includes(String(process.env.SKIP_FORKS || '').toLowerCase());
 const SKIP_ARCHIVED = ['1', 'true', 'yes'].includes(String(process.env.SKIP_ARCHIVED || '').toLowerCase());
+// DRAIN_MODE is used by the chained drain workflow: wait out any active
+// cooldown, and treat a rate-limit stop as an expected hand-off to the next
+// drain job (exit 0 after persisting the new cooldown) instead of a failure.
+const DRAIN_MODE = ['1', 'true', 'yes'].includes(String(process.env.DRAIN_MODE || '').toLowerCase());
 const GIT_TIMEOUT_MS = Number(process.env.GIT_TIMEOUT_MS || 0);
 // GitHub secondary rate limits warn against rapid bursts of mutating requests
 // (repo creation, visibility updates, disabling Actions). Space them out.
@@ -62,6 +66,7 @@ function warn(message) {
 }
 
 const BACKOFF_FILE = path.join(process.cwd(), '.mirror-backoff-until');
+const STATUS_FILE = path.join(process.cwd(), '.mirror-status');
 
 function readBackoffUntil() {
   try {
@@ -75,6 +80,17 @@ function readBackoffUntil() {
 
 function writeBackoffUntil(untilMs) {
   fs.writeFileSync(BACKOFF_FILE, `${new Date(untilMs).toISOString()}\n`);
+}
+
+function writeStatus(complete, details) {
+  const lines = [
+    `complete=${complete ? 'true' : 'false'}`,
+    `ok=${details.ok}`,
+    `total=${details.total}`,
+    `failed=${details.failed}`,
+    `backoff_until=${details.backoffUntil ? new Date(details.backoffUntil).toISOString() : ''}`,
+  ];
+  fs.writeFileSync(STATUS_FILE, `${lines.join('\n')}\n`);
 }
 
 function labelOf(repo) {
@@ -374,8 +390,13 @@ async function main() {
   // expires instead of retrying and extending GitHub's abuse block.
   const backoffUntil = readBackoffUntil();
   if (backoffUntil > Date.now()) {
-    log(`GitHub rate-limit cooldown active until ${new Date(backoffUntil).toISOString()}; skipping this run`);
-    return;
+    if (!DRAIN_MODE) {
+      log(`GitHub rate-limit cooldown active until ${new Date(backoffUntil).toISOString()}; skipping this run`);
+      return;
+    }
+    const delay = backoffUntil - Date.now() + 2000;
+    log(`GitHub rate-limit cooldown active until ${new Date(backoffUntil).toISOString()}; waiting ${Math.ceil(delay / 1000)}s`);
+    await sleep(delay);
   }
 
   let sourceRepos = await listSourceRepos();
@@ -411,6 +432,7 @@ async function main() {
   let mirrored = 0;
   let pushedRepos = 0;
   let createdRepos = 0;
+  let checkedOk = 0;
   let failed = 0;
   let stoppedForRateLimit = 0;
   for (const source of selected) {
@@ -425,6 +447,7 @@ async function main() {
         if (created) createdRepos += 1;
       }
       const result = await mirrorRepo(source, backupState);
+      checkedOk += 1;
       if (result.synced) {
         mirrored += 1;
         if (result.pushedTo > 0) pushedRepos += 1;
@@ -435,18 +458,30 @@ async function main() {
     }
   }
   log(
-    `done: mirrored=${mirrored} pushed=${pushedRepos} createdBackupRepos=${createdRepos} failed=${failed} deferred=${stoppedForRateLimit} total=${selected.length}`,
+    `done: mirrored=${mirrored} pushed=${pushedRepos} createdBackupRepos=${createdRepos} failed=${failed} deferred=${stoppedForRateLimit} ok=${checkedOk} total=${selected.length}`,
   );
+  const fullScope = !ONLY_REPO && !SKIP_FORKS && !SKIP_ARCHIVED;
   if (fatalRateLimit) {
     const until = Date.now() + 60 * 60 * 1000;
     writeBackoffUntil(until);
+    if (fullScope) {
+      writeStatus(false, { ok: checkedOk, total: selected.length, failed, backoffUntil: until });
+    }
     fail(null, fatalRateLimit);
     log(`cooldown: skipping runs until ${new Date(until).toISOString()}`);
-    process.exitCode = 1;
+    if (!DRAIN_MODE) process.exitCode = 1;
   } else if (failed > 0) {
+    if (fullScope) {
+      writeStatus(false, { ok: checkedOk, total: selected.length, failed, backoffUntil: 0 });
+    }
     process.exitCode = 1;
   } else {
     fs.rmSync(BACKOFF_FILE, { force: true });
+    if (fullScope) {
+      const complete = checkedOk === selected.length;
+      writeStatus(complete, { ok: checkedOk, total: selected.length, failed: 0, backoffUntil: 0 });
+      if (DRAIN_MODE && complete) log('drain complete: all sources mirrored and verified');
+    }
   }
 }
 
