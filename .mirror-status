@@ -1,5 +1,5 @@
 complete=false
-ok=78
+ok=89
 total=105
-failed=3
-backoff_until=2026-12-20T07:35:14.894Z
+failed=2
+backoff_until=2026-12-20T08:39:31.227Z
