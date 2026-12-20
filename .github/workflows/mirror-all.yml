@@ -39,6 +39,8 @@ jobs:
     steps:
       - name: Check out mirror control repository
         uses: actions/checkout@v4
+        with:
+          ref: main
 
       - name: Keep mirror schedule active
         # GitHub disables schedules on public repos after 60 days without
@@ -84,5 +86,15 @@ jobs:
             git config user.name 'github-actions[bot]'
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
             git commit -m 'chore: update mirror cooldown state'
-            git push origin HEAD:main
+            pushed=false
+            for attempt in 1 2 3; do
+              git fetch origin main
+              if git rebase origin/main && git push origin HEAD:main; then
+                pushed=true
+                break
+              fi
+              git rebase --abort 2>/dev/null || true
+              sleep $((attempt * 5))
+            done
+            [ "$pushed" = true ] || { echo '::error::could not persist mirror state'; exit 1; }
           fi
